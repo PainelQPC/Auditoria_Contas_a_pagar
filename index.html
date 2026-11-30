@@ -4415,12 +4415,34 @@ const Sanadas = {
   mapa: new Map(),
   id(tituloKey, campo){ return String(tituloKey)+"||"+String(campo); },
   get(tituloKey, campo){ return this.mapa.get(this.id(tituloKey, campo)) || null; },
+  // id → data em que a divergência foi REABERTA (desmarcada): impede que uma validação mais antiga,
+  // vinda do arquivo de um conferente, volte a marcá-la
+  reabertas: {},
   async carregar(){
     try{ const r=await IDB.get("config","sanadasDivergencias"); if(r && Array.isArray(r.value)) for(const x of r.value) if(x && x.id) this.mapa.set(x.id, x); }catch(e){}
+    try{ const r=await IDB.get("config","sanadasReabertas"); if(r && r.value && typeof r.value==="object") this.reabertas=r.value; }catch(e){}
     try{ if(await Sync.disponivel()) for(const x of await Sync.lerColecao("sanadas")) if(x && x.id) this.mapa.set(x.id, x); }catch(e){}
   },
   aplicarRemoto(registros){ this.mapa = new Map((registros||[]).filter(x=>x && x.id).map(x=>[x.id, x])); },
-  async salvarLocal(){ try{ await IDB.put("config", {key:"sanadasDivergencias", value:[...this.mapa.values()]}); }catch(e){} },
+  async salvarLocal(){
+    try{ await IDB.put("config", {key:"sanadasDivergencias", value:[...this.mapa.values()]}); }catch(e){}
+    try{ await IDB.put("config", {key:"sanadasReabertas", value:this.reabertas}); }catch(e){}
+  },
+  // Painel principal: aplica o arquivo de validações de um conferente (gerado pela cópia/link).
+  // Vale a ação mais recente de cada divergência — a do arquivo, a já registrada aqui ou uma reabertura.
+  async mesclarRetorno(obj){
+    let aplicadas=0, ignoradas=0;
+    for(const x of (obj && obj.marcas) || []){
+      if(!x || !x.id || !x.em || !x.tituloKey) continue;
+      const atual=this.mapa.get(x.id), ultimo=[String((atual && atual.em)||""), String(this.reabertas[x.id]||"")].sort().pop();
+      if(String(x.em) <= ultimo){ ignoradas++; continue; }
+      if(x.acao==="reabrir"){ this.mapa.delete(x.id); this.reabertas[x.id]=x.em; }
+      else { this.mapa.set(x.id, {id:x.id, tituloKey:x.tituloKey, campo:x.campo, por:x.por||obj.por||"Conferente", em:x.em, origem:"link"}); delete this.reabertas[x.id]; }
+      aplicadas++;
+    }
+    if(aplicadas){ await this.salvarLocal(); try{ Match.reindexar(); }catch(e){} }
+    return {aplicadas, ignoradas};
+  },
   async nomeUsuario(){
     try{ const u=window.claude && await window.claude.use("user"); const me=u && await u.me(); if(me && me.name) return me.name; }catch(e){}
     let nome=""; try{ nome=localStorage.getItem("qpc_conferente")||""; }catch(e){}
@@ -4436,22 +4458,94 @@ const Sanadas = {
   },
   async alternarEl(el){
     const tituloKey=el.dataset.titulo, campos=JSON.parse(el.dataset.campos||"[]"), marcar=el.checked;
+    const pelaCopia = State.somenteLeitura && Retorno.habilitado();
+    if(pelaCopia && !(await Retorno.preparar())){ el.checked=!marcar; return; }   // sem pasta de retorno: não marca
     el.disabled=true;
     const por = marcar ? await this.nomeUsuario() : "";
     for(const campo of campos){
       const id=this.id(tituloKey, campo);
       if(marcar){
         const rec={id, tituloKey, campo, por, em:new Date().toISOString()};
-        this.mapa.set(id, rec);
+        this.mapa.set(id, rec); delete this.reabertas[id];
         await sincronizarEscrita("sanadas", rec);
       } else {
-        this.mapa.delete(id);
+        this.mapa.delete(id); this.reabertas[id]=new Date().toISOString();
         await sincronizarExclusao("sanadas", id);
       }
     }
     await this.salvarLocal();
+    if(pelaCopia){ try{ await Retorno.registrar(tituloKey, campos, marcar, por); }catch(e){ toast("err","Validação não gravada no arquivo de retorno: "+(e&&e.message||e)); } }
     try{ await registrarLog({processo: marcar?"DIVERGENCIA_SANADA":"DIVERGENCIA_REABERTA", arquivo:tituloKey, registros:campos.length, status:"PROCESSADO", obs:campos.join("; ")+(por?" — "+por:"")}); }catch(e){}
     render();
+  },
+};
+
+// ---------------------------------------------------------------------
+// Validação pela cópia ou pelo link (conferentes). A cópia não grava na base do painel principal:
+// cada marcação vai para o arquivo validacoes_<nome>.json numa pasta do SharePoint
+// ("Painel Fiscal x Financeiro\Validações Conferentes"). O painel principal lê esses arquivos na
+// sincronização da pasta (Sanadas.mesclarRetorno) e a próxima cópia/publicação já sai consolidada.
+// As marcações do conferente ficam guardadas no navegador dele (base própria, que a recarga da
+// cópia não apaga) até o painel principal incorporá-las.
+// ---------------------------------------------------------------------
+const Retorno = {
+  DB: "qpc_retorno_validacoes",
+  _db: null,
+  habilitado(){ return !!window.MODO_COPIA; },
+  async db(){
+    if(this._db) return this._db;
+    this._db = await new Promise((ok, er)=>{ const r=indexedDB.open(this.DB, 1); r.onupgradeneeded=()=>r.result.createObjectStore("kv"); r.onsuccess=()=>ok(r.result); r.onerror=()=>er(r.error); });
+    return this._db;
+  },
+  async get(k){ try{ const db=await this.db(); return await new Promise(ok=>{ const q=db.transaction("kv").objectStore("kv").get(k); q.onsuccess=()=>ok(q.result); q.onerror=()=>ok(undefined); }); }catch(e){ return undefined; } },
+  async put(k, v){ try{ const db=await this.db(); return await new Promise(ok=>{ const tx=db.transaction("kv","readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete=()=>ok(true); tx.onerror=()=>ok(false); }); }catch(e){ return false; } },
+  async marcas(){ return (await this.get("marcas")) || {}; },
+  // marcações deste conferente que os dados recebidos ainda não incorporaram
+  async aplicarLocais(){
+    if(!this.habilitado()) return;
+    const m = await this.marcas();
+    for(const x of Object.values(m)){
+      const atual=Sanadas.mapa.get(x.id), ultimo=[String((atual && atual.em)||""), String(Sanadas.reabertas[x.id]||"")].sort().pop();
+      if(String(x.em) <= ultimo) continue;
+      if(x.acao==="sanar") Sanadas.mapa.set(x.id, {id:x.id, tituloKey:x.tituloKey, campo:x.campo, por:x.por, em:x.em, pendente:true});
+      else Sanadas.mapa.delete(x.id);
+    }
+  },
+  // pasta de retorno com permissão de gravação (pedida no clique da caixa)
+  async preparar(){
+    if(!window.showDirectoryPicker) return true;   // navegador sem a API: o arquivo é baixado
+    let h = this._pasta || await this.get("pasta");
+    try{
+      if(h){ let p=await h.queryPermission({mode:"readwrite"}); if(p!=="granted") p=await h.requestPermission({mode:"readwrite"}); if(p==="granted"){ this._pasta=h; return true; } }
+    }catch(e){}
+    toast("info", "Escolha a pasta \"Validações Conferentes\" (em Painel Fiscal x Financeiro, na pasta do SharePoint sincronizada pelo OneDrive). Suas validações são gravadas lá para o painel principal.");
+    try{ h = await window.showDirectoryPicker({id:"qpc-validacoes", mode:"readwrite"}); }catch(e){ return false; }
+    this._pasta = h; await this.put("pasta", h);
+    return true;
+  },
+  slug(s){ return String(s||"conferente").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/[^A-Za-z0-9]+/g,"_").replace(/^_+|_+$/g,"").slice(0,40) || "conferente"; },
+  async registrar(tituloKey, campos, marcar, por){
+    if(!por) por = await Sanadas.nomeUsuario();
+    const m = await this.marcas(), em = new Date().toISOString();
+    for(const campo of campos){ const id=Sanadas.id(tituloKey, campo); m[id]={id, tituloKey, campo, acao: marcar ? "sanar" : "reabrir", por, em}; }
+    await this.put("marcas", m);
+    await this.gravarArquivo(m, por);
+  },
+  async gravarArquivo(m, por){
+    const corpo = {formato:"qpc-validacoes-conferente", versao:1, por, atualizadoEm:new Date().toISOString(),
+      base:(window.MODO_COPIA && window.MODO_COPIA.meta) || null, marcas:Object.values(m)};
+    const txt = JSON.stringify(corpo, null, 1), nome = `validacoes_${this.slug(por)}.json`;
+    try{
+      const h = window.showDirectoryPicker ? (this._pasta || await this.get("pasta")) : null;
+      if(h){
+        const fh = await h.getFileHandle(nome, {create:true}); const w = await fh.createWritable(); await w.write(txt); await w.close();
+        toast("ok", `Validação registrada em "${h.name}\\${nome}". Ela entra no painel principal na próxima sincronização.`);
+        return true;
+      }
+    }catch(e){ console.warn("Retorno:", e); }
+    await U.download(nome, txt, "application/json");
+    toast("info", `O navegador não gravou direto na pasta: o arquivo ${nome} foi baixado. Salve-o na pasta "Validações Conferentes" do SharePoint.`);
+    return false;
   },
 };
 
@@ -4461,7 +4555,7 @@ function caixaSanada(tituloKey, campos, sanadas, rotulo){
   rotulo = rotulo || "Sanada";
   const marcada = sanadas.length===campos.length;
   const quem = marcada && sanadas[0] ? `<span class="conf-obs">por ${U.escapeHtml(sanadas[0].por||"—")} em ${U.fmtData(String(sanadas[0].em||"").slice(0,10))}</span>` : "";
-  return `<label class="conf-san" onclick="event.stopPropagation()"><input type="checkbox" ${marcada?"checked":""} ${State.somenteLeitura?"disabled":""}
+  return `<label class="conf-san" onclick="event.stopPropagation()"><input type="checkbox" ${marcada?"checked":""} ${State.somenteLeitura && !Retorno.habilitado()?"disabled":""}
     data-titulo="${U.escapeHtml(tituloKey)}" data-campos="${U.escapeHtml(JSON.stringify(campos))}" onchange="Sanadas.alternarEl(this)"> ${rotulo}</label>${quem}`;
 }
 
@@ -5126,6 +5220,13 @@ const Import = {
       if(tipo==="json"){
         // Validacoes_Retencoes.json — gerado pelo Painel de Validação de Retenções
         let obj=null; try{ obj=JSON.parse(await file.text()); }catch(e){}
+        if(obj && obj.formato==="qpc-validacoes-conferente"){
+          const r = await Sanadas.mesclarRetorno(obj);
+          this.logLine(`Validações de ${obj.por||"conferente"} "${file.name}": ${r.aplicadas} aplicada(s)${r.ignoradas?` · ${r.ignoradas} já consideradas`:""}.`);
+          if(r.aplicadas){ try{ await registrarLog({processo:"VALIDACOES_CONFERENTE", arquivo:file.name, registros:r.aplicadas, status:"PROCESSADO", obs:`${r.aplicadas} validação(ões) de ${obj.por||"conferente"}`}); }catch(e){} }
+          contadores.registros += r.aplicadas;
+          return {ok:true, tipo:"VALIDACOES_CONFERENTE", registros:r.aplicadas};
+        }
         if(obj && obj.formato==="qpc-validacao-retencoes"){
           const n = await ValRet.importar(obj);
           this.logLine(`Validação de retenções "${file.name}": ${n} título(s) (gerado em ${String(obj.gerado_em||"").slice(0,16).replace("T"," ")}).`);
@@ -5604,6 +5705,12 @@ const PastaDados = {
         const sub = await LimpezaAnexos.localizarPasta(x.h);
         if(sub && sub.h!==x.h){
           for await (const [nm, eh] of x.h.entries()) if(eh.kind==="file" && /\.(xlsx|xls|json)$/i.test(nm) && !nm.startsWith("~$")) entradas.push({h:eh, caminho:"Anexos/"+nm});
+          // validações feitas pelos conferentes na cópia/link: subpasta "Validações Conferentes"
+          try{
+            for await (const [nm, eh] of x.h.entries())
+              if(eh.kind==="directory" && /^valida[cç][oõ]es\s+conferentes$/i.test(nm.normalize("NFC").trim()))
+                for await (const [fn, fe] of eh.entries()) if(fe.kind==="file" && /\.json$/i.test(fn) && !fn.startsWith("~$")) entradas.push({h:fe, caminho:"Anexos/"+nm+"/"+fn});
+          }catch(e){}
           entradas.push(...(await this.listarArquivos(sub.h, 6, "Anexos/"+sub.caminho)).filter(e=>/\.pdf$/i.test(e.caminho)));
         } else {
           entradas.push(...(await this.listarArquivos(x.h, 6, "Anexos/")).filter(e=>/\.(pdf|xlsx|xls|json)$/i.test(e.caminho)));
@@ -6838,7 +6945,8 @@ async function renderPastaPanelConteudo(){
         : `Validações de retenções: arquivo Validacoes_Retencoes.json não encontrado nas pastas conectadas — no Painel de Retenções, a pasta 📎 deve ser a mesma <b>Painel Fiscal x Financeiro</b> selecionada aqui.`}</span>
       <button class="btn btn-sm btn-ghost" ${await PastaDados.handlePapel("anexos") || legado ? "" : "disabled"} onclick="LimpezaAnexos.verificar()" title="Identifica no Extrato de Pagamento os títulos pagos há mais de 60 dias e exclui os arquivos deles da pasta de anexos (prévia e confirmação antes)">🧹 Limpar anexos de títulos pagos</button>
     </div>
-    ${await blocoSharePoint()}`;
+    ${await blocoSharePoint()}
+    ${await blocoLink()}`;
 }
 // Data do último pagamento no Extrato de Pagamento lido: alerta quando parado há mais de 3 dias
 function ultimoPagamentoExtrato(){
@@ -7344,8 +7452,7 @@ function abrirModalBackup(){
 // Ao ser aberta, a cópia usa um armazenamento separado, recarregado do próprio arquivo,
 // e fica em modo somente leitura (sem sincronizar, validar ou editar).
 // ---------------------------------------------------------------------
-async function gerarHtmlCopia(){
-    if(!window.HTML_BASE_COPIA) throw new Error("não foi possível gerar a cópia neste navegador");
+async function montarDadosCopia(){
     const dados={};
     for(const st of ["empresas","titulos","pagamentos","notasFiscais","retencoes","obrigacoes","regrasObrigacao","contasAPagarVenc","anexos"]){
       try{ dados[st]=await IDB.getAll(st); }catch(e){ dados[st]=[]; }
@@ -7358,13 +7465,17 @@ async function gerarHtmlCopia(){
     try{
       for(const c of await IDB.getAll("config")){
         const k=String(c.key||"");
-        if(/Handle$|^anexoTexto\||^base3_|^pastaArquivosMeta$|^pasta\w*Nome$/.test(k)) continue;   // pastas, textos e bases brutas ficam de fora
+        if(/Handle$|^anexoTexto\||^base3_|^pastaArquivosMeta$|^pasta\w*Nome$|^github/.test(k)) continue;   // pastas, textos, bases brutas e o acesso ao GitHub ficam de fora
         dados.config.push(c);
       }
     }catch(e){}
     let por=""; try{ por=localStorage.getItem("qpc_conferente")||""; }catch(e){}
     const meta={geradoEm:new Date().toISOString(), por, ultimaAtualizacao:State.__ultimaAtualizacao||null};
-    const json=JSON.stringify({meta, dados}).replace(/</g,"\\u003c");
+    return {meta, dados};
+}
+async function gerarHtmlCopia(){
+    if(!window.HTML_BASE_COPIA) throw new Error("não foi possível gerar a cópia neste navegador");
+    const json=JSON.stringify(await montarDadosCopia()).replace(/</g,"\\u003c");
     // dados logo DEPOIS do <meta charset>: o navegador só procura a codificação no início do arquivo
     // (antes, os ~50 MB de dados vinham antes dela e acentos podiam aparecer trocados na cópia)
     const bloco = `\n<script id="qpcCopiaDados" type="application/json">${json}<\/script>`;
@@ -7414,6 +7525,116 @@ async function salvarNoSharePoint(trocar, silencioso){
     return "ok";
   }catch(e){ toast("err","Falha ao salvar no SharePoint: "+(e&&e.message||e)); }
 }
+// ---------------------------------------------------------------------
+// Link (GitHub Pages): o painel principal publica os MESMOS dados da cópia, compactados e
+// criptografados (AES-GCM, chave derivada da senha da equipe por PBKDF2), num ramo próprio do
+// repositório ("dados", sempre com um único commit — o histórico não cresce). O index.html do link
+// baixa o arquivo, pede a senha e abre como cópia (consulta + validação pelo arquivo de retorno).
+// O token do GitHub e a senha ficam só neste navegador (não vão para a cópia nem para o link).
+// ---------------------------------------------------------------------
+const LINK_REPO = "PainelQPC/Auditoria_Contas_a_pagar", LINK_RAMO_DADOS = "dados", LINK_ARQ = "dados.bin";
+const LINK_URL_DADOS = `https://raw.githubusercontent.com/${LINK_REPO}/${LINK_RAMO_DADOS}/${LINK_ARQ}`;
+const LinkCripto = {
+  ITER: 310000,
+  async chave(senha, salt, uso){
+    const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(senha), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:this.ITER, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, [uso]);
+  },
+  async gzip(txt){ return new Uint8Array(await new Response(new Blob([txt]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer()); },
+  async gunzip(bytes){ return await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text(); },
+  async cifrar(txt, senha){
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, await this.chave(senha, salt, "encrypt"), await this.gzip(txt)));
+    const out = new Uint8Array(4+16+12+ct.length); out.set(new TextEncoder().encode("QPC1"),0); out.set(salt,4); out.set(iv,20); out.set(ct,32);
+    return out;
+  },
+  async decifrar(bytes, senha){
+    if(new TextDecoder().decode(bytes.subarray(0,4))!=="QPC1") throw new Error("arquivo de dados inválido");
+    const salt = bytes.subarray(4,20), iv = bytes.subarray(20,32), ct = bytes.subarray(32);
+    let pt; try{ pt = await crypto.subtle.decrypt({name:"AES-GCM", iv}, await this.chave(senha, salt, "decrypt"), ct); }catch(e){ const er=new Error("senha incorreta"); er.code="SENHA"; throw er; }
+    return JSON.parse(await this.gunzip(new Uint8Array(pt)));
+  },
+};
+const GitHubPub = {
+  rodando: false,
+  async cfg(){ try{ const r=await IDB.get("config","githubPublicacao"); return (r && r.value) || {}; }catch(e){ return {}; } },
+  async salvarCfg(c){ await IDB.put("config", {key:"githubPublicacao", value:c}); },
+  async api(token, metodo, caminho, corpo){
+    const r = await fetch(`https://api.github.com/repos/${LINK_REPO}${caminho}`, {method:metodo,
+      headers:{"Authorization":"Bearer "+token, "Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28", ...(corpo?{"Content-Type":"application/json"}:{})},
+      body: corpo ? JSON.stringify(corpo) : undefined});
+    if(metodo==="GET" && r.status===404) return null;
+    if(!r.ok){ let t=""; try{ t=(await r.json()).message||""; }catch(e){} throw new Error(`GitHub respondeu ${r.status}${t?": "+t:""}`); }
+    return r.status===204 ? {} : r.json();
+  },
+  b64(bytes){ let s=""; for(let i=0;i<bytes.length;i+=0x8000) s+=String.fromCharCode.apply(null, bytes.subarray(i, i+0x8000)); return btoa(s); },
+  async sha256(txt){ return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt)))].map(b=>b.toString(16).padStart(2,"0")).join(""); },
+  async publicar(silencioso){
+    if(window.MODO_COPIA || State.somenteLeitura) return "copia";
+    const c = await this.cfg();
+    if(!c.token || !c.senha){ if(!silencioso) toast("err","Informe o token do GitHub e a senha do link em Atualizar Dados → Link (GitHub)."); return "sem-config"; }
+    if(this.rodando) return "rodando";
+    this.rodando = true;
+    try{
+      if(!silencioso) toast("info","Publicando os dados no link…");
+      const pacote = await LinkCripto.cifrar(JSON.stringify(await montarDadosCopia()), c.senha);
+      const blob = await this.api(c.token, "POST", "/git/blobs", {content:this.b64(pacote), encoding:"base64"});
+      const tree = await this.api(c.token, "POST", "/git/trees", {tree:[{path:LINK_ARQ, mode:"100644", type:"blob", sha:blob.sha}]});
+      const commit = await this.api(c.token, "POST", "/git/commits", {message:"Dados do painel — "+new Date().toLocaleString("pt-BR"), tree:tree.sha, parents:[]});
+      const ref = await this.api(c.token, "GET", "/git/ref/heads/"+LINK_RAMO_DADOS);
+      if(ref) await this.api(c.token, "PATCH", "/git/refs/heads/"+LINK_RAMO_DADOS, {sha:commit.sha, force:true});
+      else await this.api(c.token, "POST", "/git/refs", {ref:"refs/heads/"+LINK_RAMO_DADOS, sha:commit.sha});
+      const codigo = await this.publicarCodigo(c);
+      c.ultimo = {em:new Date().toISOString(), tamanho:pacote.length, codigo};
+      await this.salvarCfg(c);
+      toast("ok", `Link atualizado (${(pacote.length/1048576).toFixed(1)} MB criptografados${codigo?" + código do painel":""}). Os dados aparecem no link em até ~5 minutos.`);
+      if(document.getElementById("pastaPanel")) renderPastaPanel();
+      return "ok";
+    }catch(e){
+      toast("err", "Falha ao publicar no link (GitHub): "+(e && e.message || e));
+      return "erro";
+    }finally{ this.rodando = false; }
+  },
+  // index.html do link = o código deste painel (sem dados); só envia quando mudou
+  async publicarCodigo(c){
+    const html = window.HTML_BASE_COPIA; if(!html) return false;
+    const hash = await this.sha256(html);
+    if(c.hashCodigo === hash) return false;
+    const repo = await this.api(c.token, "GET", "");
+    const ramo = (repo && repo.default_branch) || "main";
+    const atual = await this.api(c.token, "GET", "/contents/index.html?ref="+encodeURIComponent(ramo));
+    await this.api(c.token, "PUT", "/contents/index.html", {message:"Atualiza o código do painel", content:this.b64(new TextEncoder().encode(html)), branch:ramo, ...(atual && atual.sha ? {sha:atual.sha} : {})});
+    c.hashCodigo = hash;
+    return true;
+  },
+};
+async function salvarConfigLink(){
+  const c = await GitHubPub.cfg();
+  const tk = (document.getElementById("ghToken")||{}).value||"", sn = (document.getElementById("ghSenha")||{}).value||"";
+  if(tk.trim()) c.token = tk.trim();
+  if(sn){ if(sn.length < 10){ toast("err","Use uma senha com pelo menos 10 caracteres (o arquivo de dados fica num repositório público)."); return; } c.senha = sn; }
+  await GitHubPub.salvarCfg(c);
+  toast("ok","Configuração do link salva neste navegador.");
+  renderPastaPanel();
+}
+async function blocoLink(){
+  const c = await GitHubPub.cfg(), E = U.escapeHtml;
+  const quando = c.ultimo ? new Date(c.ultimo.em).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
+  const url = "https://"+LINK_REPO.split("/")[0].toLowerCase()+".github.io/"+LINK_REPO.split("/")[1]+"/";
+  const campo = "width:100%;font-size:11.5px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text)";
+  return `<div class="pasta-panel" style="margin-top:8px;flex-wrap:wrap">
+    <div style="flex:1 1 320px"><strong>🌐 Link para a equipe (GitHub)</strong>
+      <div class="helptext">Publica os dados deste painel, criptografados com a senha da equipe, em <a href="${E(url)}" target="_blank">${E(url)}</a>. Quem abre o link digita a senha, consulta e marca validações (gravadas na pasta <b>Validações Conferentes</b> do SharePoint e incorporadas aqui na próxima sincronização).
+        <br>${c.token && c.senha ? `<b>Publicação automática ativa</b> (junto com a cópia do SharePoint)${quando?` · última: ${quando}`:" · ainda não publicado"}.` : "Configure o token e a senha para ativar."}
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px">
+          <input id="ghToken" type="password" autocomplete="off" placeholder="${c.token?"Token salvo (deixe vazio para manter)":"Token do GitHub (fine-grained, só este repositório)"}" style="${campo}">
+          <input id="ghSenha" type="password" autocomplete="new-password" placeholder="${c.senha?"Senha salva (deixe vazio para manter)":"Senha do link (mín. 10 caracteres)"}" style="${campo}">
+        </div></div></div>
+    <button class="btn btn-sm" onclick="salvarConfigLink()">Salvar</button>
+    <button class="btn btn-sm btn-primary" onclick="GitHubPub.publicar(false)">Publicar agora</button>
+  </div>`;
+}
+
 // Salvamento automático: depois de sincronizar e de terminar a leitura dos PDFs (aguarda a leitura em andamento)
 let _spTimer=null;
 function agendarSalvarSharePoint(){
@@ -7423,6 +7644,7 @@ function agendarSalvarSharePoint(){
     if(Conformidade.ocupado && Conformidade.ocupado()) return agendarSalvarSharePoint();   // leitura em andamento: espera terminar
     if(typeof sincronizandoPasta!=="undefined" && sincronizandoPasta) return agendarSalvarSharePoint();
     await salvarNoSharePoint(false, true);
+    try{ const c=await GitHubPub.cfg(); if(c.token && c.senha) await GitHubPub.publicar(true); }catch(e){}
   }, window.__spDelay || 15000);
 }
 // Abertura de uma cópia: recarrega os dados embutidos no armazenamento separado
@@ -7648,6 +7870,7 @@ async function init(){
   await Conformidade.carregar(); // resultados de leitura dos anexos (seção 6b)
   if(!window.MODO_COPIA) Conformidade.reclassificarOrcamentos().then(n=>{ if(n){ Match.reindexar(); render(); toast("info", `${n} anexo(s) reconhecido(s) como orçamento/cotação (não fiscal) e retirado(s) da conferência.`); } }).catch(()=>{});
   await Sanadas.carregar();      // divergências marcadas como sanadas (check manual)
+  await Retorno.aplicarLocais(); // cópia/link: validações deste conferente ainda não incorporadas
   await Autorizacoes.carregar(); // status de aprovação das parcelas (Autorização de Parcela)
   await ValRet.carregar();       // validações do Painel de Validação de Retenções
   await Base3.carregar();        // Extrato de Pagamento e Apropriação por Obra (base de títulos)
@@ -7709,7 +7932,7 @@ async function init(){
     document.getElementById("btnBackup").hidden = true;
     const m=window.MODO_COPIA.meta||{}, b=document.getElementById("somenteLeituraBadge");
     const quando = m.geradoEm ? new Date(m.geradoEm).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
-    b.textContent = "👁 Cópia somente leitura" + (quando ? " · dados de "+quando : "");
+    b.textContent = (window.MODO_LINK ? "👁 Consulta pelo link" : "👁 Cópia somente leitura") + (quando ? " · dados de "+quando : "");
     b.title = "Cópia gerada a partir do painel de auditoria"+(m.por?" de "+m.por:"")+". Para ver dados mais recentes, abra a cópia mais nova publicada.";
   }
 
@@ -7777,6 +8000,45 @@ setInterval(()=>{
   tentarSincronizacaoSilenciosaDaPasta().finally(()=>Conformidade.processarPendentes({silencioso:true}));
 }, CICLO_ATUALIZACAO_MS);
 
+// Link (GitHub Pages): baixa o arquivo de dados e pede a senha da equipe (lembrada neste computador, se marcado)
+async function abrirDadosDoLink(){
+  const tela = document.createElement("div");
+  tela.style.cssText = "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(10,14,20,.72);font-family:inherit";
+  tela.innerHTML = `<div style="background:var(--surface,#fff);color:var(--text,#1a2333);border-radius:12px;padding:22px 24px;width:min(420px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)">
+    <h3 style="margin:0 0 6px;font-size:17px">Painel Contas a Pagar — Auditoria</h3>
+    <p id="lkMsg" style="margin:0 0 12px;font-size:13px;opacity:.8">Baixando os dados…</p>
+    <div id="lkForm" hidden><input id="lkSenha" type="password" placeholder="Senha da equipe" style="width:100%;padding:9px;font-size:14px;border:1px solid #b9c2cf;border-radius:8px;box-sizing:border-box">
+    <label style="display:block;margin:8px 0 12px;font-size:12.5px"><input id="lkLembrar" type="checkbox" checked> Lembrar neste computador</label>
+    <button id="lkOk" style="width:100%;padding:9px;border:0;border-radius:8px;background:#1f6feb;color:#fff;font-size:14px;cursor:pointer">Abrir</button></div></div>`;
+  document.body.appendChild(tela);
+  const msg = t => { const m=document.getElementById("lkMsg"); if(m) m.textContent=t; };
+  let bytes;
+  try{
+    const r = await fetch(LINK_URL_DADOS+"?v="+Date.now(), {cache:"no-store"});
+    if(r.status===404){ msg("Os dados ainda não foram publicados pelo painel principal."); await new Promise(ok=>setTimeout(ok,2500)); tela.remove(); return null; }
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    bytes = new Uint8Array(await r.arrayBuffer());
+  }catch(e){ msg("Não foi possível baixar os dados ("+(e&&e.message||e)+"). Recarregue a página."); return null; }
+  let salva=""; try{ salva=localStorage.getItem("qpc_link_senha")||""; }catch(e){}
+  if(salva){ try{ msg("Abrindo…"); const d=await LinkCripto.decifrar(bytes, salva); tela.remove(); return d; }catch(e){ try{ localStorage.removeItem("qpc_link_senha"); }catch(_){} } }
+  msg("Digite a senha da equipe para abrir os dados.");
+  document.getElementById("lkForm").hidden = false;
+  const inp = document.getElementById("lkSenha"); inp.focus();
+  return await new Promise(ok=>{
+    const tentar = async ()=>{
+      const sn = inp.value; if(!sn) return;
+      msg("Abrindo…");
+      try{
+        const d = await LinkCripto.decifrar(bytes, sn);
+        if(document.getElementById("lkLembrar").checked){ try{ localStorage.setItem("qpc_link_senha", sn); }catch(e){} }
+        tela.remove(); ok(d);
+      }catch(e){ msg(e && e.code==="SENHA" ? "Senha incorreta. Tente de novo." : "Falha ao abrir os dados: "+(e&&e.message||e)); inp.select(); }
+    };
+    document.getElementById("lkOk").onclick = tentar;
+    inp.addEventListener("keydown", e=>{ if(e.key==="Enter") tentar(); });
+  });
+}
+
 // Antes de iniciar: o armazenamento do navegador precisa estar disponível. Em visualizadores protegidos
 // (ex.: visualização de arquivos dentro do chat) ele é bloqueado — mostra como abrir, em vez de tela vazia.
 (async()=>{
@@ -7797,7 +8059,8 @@ setInterval(()=>{
   // as pastas de dados conectadas, abre como painel principal; os colegas continuam vendo a cópia.
   // Para ver a cópia mesmo assim, abra o arquivo com "#copia" no fim do endereço.
   let editorLocal=false;
-  if(elCopia && !/copia/i.test(location.hash||"")){
+  const ehLink = !elCopia && /\.github\.io$/i.test(location.hostname||"") && !/editor/i.test((location.search||"")+(location.hash||""));
+  if((elCopia && !/copia/i.test(location.hash||"")) || ehLink){
     try{
       editorLocal = await new Promise(ok=>{
         let fim=false; const sai=v=>{ if(!fim){ fim=true; ok(v); } };
@@ -7819,6 +8082,10 @@ setInterval(()=>{
     }catch(e){ editorLocal=false; }
   }
   if(elCopia && !editorLocal){ try{ window.MODO_COPIA=JSON.parse(elCopia.textContent); DB_NAME="qpc_painel_fiscal_copia_visualizacao"; }catch(e){ window.MODO_COPIA=null; } }
+  if(ehLink && !editorLocal){
+    const d = await abrirDadosDoLink();
+    window.MODO_COPIA = d || {meta:{}, dados:{}}; window.MODO_LINK = true; DB_NAME = "qpc_painel_fiscal_copia_visualizacao";
+  }
   if(elCopia && editorLocal){ try{ elCopia.remove(); }catch(e){} setTimeout(()=>{ try{ toast("info","Arquivo da cópia do SharePoint aberto no computador de quem edita: o painel abriu como PRINCIPAL (base deste navegador + pastas conectadas), não com os dados congelados da cópia."); }catch(e){} }, 1200); }
   let ok=true;
   try{ if(!window.indexedDB) throw new Error("sem IndexedDB"); await IDB.open(); }catch(e){ ok=false; }
