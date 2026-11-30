@@ -4444,6 +4444,7 @@ const Sanadas = {
     return {aplicadas, ignoradas};
   },
   async nomeUsuario(){
+    if(typeof Fire!=="undefined" && Fire.ativo()) return Fire.nome();
     try{ const u=window.claude && await window.claude.use("user"); const me=u && await u.me(); if(me && me.name) return me.name; }catch(e){}
     let nome=""; try{ nome=localStorage.getItem("qpc_conferente")||""; }catch(e){}
     if(nome) return nome;
@@ -4474,7 +4475,8 @@ const Sanadas = {
       }
     }
     await this.salvarLocal();
-    if(pelaCopia){ try{ await Retorno.registrar(tituloKey, campos, marcar, por); }catch(e){ toast("err","Validação não gravada no arquivo de retorno: "+(e&&e.message||e)); } }
+    if(pelaCopia){ try{ await Retorno.registrar(tituloKey, campos, marcar, por); }catch(e){ toast("err","Validação não gravada: "+(e&&e.message||e)); } }
+    else if(Fire.ativo()){ try{ await Fire.gravarValidacoes(tituloKey, campos, marcar, por); }catch(e){ console.warn("Firebase: validação do principal", e); } }
     try{ await registrarLog({processo: marcar?"DIVERGENCIA_SANADA":"DIVERGENCIA_REABERTA", arquivo:tituloKey, registros:campos.length, status:"PROCESSADO", obs:campos.join("; ")+(por?" — "+por:"")}); }catch(e){}
     render();
   },
@@ -4513,6 +4515,7 @@ const Retorno = {
   },
   // pasta de retorno com permissão de gravação (pedida no clique da caixa)
   async preparar(){
+    if(Fire.ativo()) return true;                  // logado no Firebase: não precisa de pasta
     if(!window.showDirectoryPicker) return true;   // navegador sem a API: o arquivo é baixado
     let h = this._pasta || await this.get("pasta");
     try{
@@ -4525,10 +4528,15 @@ const Retorno = {
   },
   slug(s){ return String(s||"conferente").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/[^A-Za-z0-9]+/g,"_").replace(/^_+|_+$/g,"").slice(0,40) || "conferente"; },
   async registrar(tituloKey, campos, marcar, por){
-    if(!por) por = await Sanadas.nomeUsuario();
+    if(!por) por = Fire.ativo() ? Fire.nome() : await Sanadas.nomeUsuario();
     const m = await this.marcas(), em = new Date().toISOString();
     for(const campo of campos){ const id=Sanadas.id(tituloKey, campo); m[id]={id, tituloKey, campo, acao: marcar ? "sanar" : "reabrir", por, em}; }
     await this.put("marcas", m);
+    if(Fire.ativo()){
+      await Fire.gravarValidacoes(tituloKey, campos, marcar, por);
+      toast("ok", "Validação registrada — já aparece para a equipe e no painel principal.");
+      return;
+    }
     await this.gravarArquivo(m, por);
   },
   async gravarArquivo(m, por){
@@ -6946,7 +6954,8 @@ async function renderPastaPanelConteudo(){
       <button class="btn btn-sm btn-ghost" ${await PastaDados.handlePapel("anexos") || legado ? "" : "disabled"} onclick="LimpezaAnexos.verificar()" title="Identifica no Extrato de Pagamento os títulos pagos há mais de 60 dias e exclui os arquivos deles da pasta de anexos (prévia e confirmação antes)">🧹 Limpar anexos de títulos pagos</button>
     </div>
     ${await blocoSharePoint()}
-    ${await blocoLink()}`;
+    ${await blocoFirebase()}
+    ${(await GitHubPub.cfg()).token ? await blocoLink() : ""}`;
 }
 // Data do último pagamento no Extrato de Pagamento lido: alerta quando parado há mais de 3 dias
 function ultimoPagamentoExtrato(){
@@ -7608,6 +7617,162 @@ const GitHubPub = {
     return true;
   },
 };
+// ---------------------------------------------------------------------
+// FIREBASE — dados do painel e validações em tempo real, protegidos por login (e-mail e senha).
+//  • painel/meta + painel_partes/{versao}_{i}: os mesmos dados da cópia, compactados (gzip) e divididos
+//    em partes de até ~900 KB (limite de 1 MB por documento). Só o painel principal grava.
+//  • validacoes/{id}: cada marcação "Sanada"/reabertura de qualquer pessoa. Todos os painéis abertos
+//    recebem na hora; o principal incorpora à sua base e a próxima publicação já sai consolidada.
+// As regras de segurança do Firestore (no console) garantem: só e-mails @qpc.com.br logados leem;
+// só o e-mail do Igor publica dados; cada um grava validações só em seu próprio nome.
+// ---------------------------------------------------------------------
+const FIREBASE_CONFIG = {apiKey:"AIzaSyCWRm07FMuMYxS8d5liZDFcfiDBoZ3xUEQ", authDomain:"painel-qpc-auditoria.firebaseapp.com", projectId:"painel-qpc-auditoria", storageBucket:"painel-qpc-auditoria.firebasestorage.app", messagingSenderId:"423853835144", appId:"1:423853835144:web:79197cfd7a14f1b8d0303d"};   // ← configuração do app web (firebaseConfig) do projeto no Firebase
+const FIREBASE_SDK = "https://www.gstatic.com/firebasejs/10.14.1/";
+const Fire = {
+  _sdk: null, auth: null, db: null, user: null, rodando: false, _unsub: null,
+  configurado(){ return !!(FIREBASE_CONFIG && FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.projectId); },
+  ativo(){ return !!(this.configurado() && this.user); },
+  async carregarSdk(){
+    if(!this.configurado()) throw new Error("Firebase não configurado neste painel");
+    if(this._sdk) return this._sdk;
+    const add = src => new Promise((ok, er)=>{ const el=document.createElement("script"); el.src=src; el.onload=ok; el.onerror=()=>er(new Error("não foi possível carregar o Firebase (verifique a internet)")); document.head.appendChild(el); });
+    this._sdk = (async ()=>{
+      if(!window.firebase){ await add(FIREBASE_SDK+"firebase-app-compat.js"); }
+      await add(FIREBASE_SDK+"firebase-auth-compat.js"); await add(FIREBASE_SDK+"firebase-firestore-compat.js");
+      const app = firebase.apps && firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
+      this.auth = firebase.auth(app); this.db = firebase.firestore(app);
+      await new Promise(ok=>{ const u=this.auth.onAuthStateChanged(x=>{ this.user=x; u(); ok(); }); });
+      this.auth.onAuthStateChanged(x=>{ this.user=x; });
+      return true;
+    })();
+    this._sdk.catch(()=>{ this._sdk=null; });
+    return this._sdk;
+  },
+  msgErro(e){
+    const c = (e && e.code) || "";
+    if(/invalid-credential|wrong-password|user-not-found|invalid-login/.test(c)) return "E-mail ou senha incorretos.";
+    if(/too-many-requests/.test(c)) return "Muitas tentativas. Aguarde alguns minutos ou redefina a senha.";
+    if(/permission-denied/.test(c)) return "Sem permissão: confira se o seu e-mail está cadastrado (só e-mails @qpc.com.br têm acesso).";
+    if(/network/.test(c)) return "Sem conexão com o Firebase. Verifique a internet.";
+    return (e && e.message) || String(e);
+  },
+  async entrar(email, senha){ await this.carregarSdk(); const r=await this.auth.signInWithEmailAndPassword(String(email||"").trim(), senha); this.user=r.user; return r.user; },
+  async sair(){ try{ if(this.auth) await this.auth.signOut(); }catch(e){} this.user=null; if(this._unsub){ try{ this._unsub(); }catch(e){} this._unsub=null; } },
+  async redefinir(email){ await this.carregarSdk(); await this.auth.sendPasswordResetEmail(String(email||"").trim()); },
+  nome(){ const u=this.user; return u ? (u.displayName || String(u.email||"").split("@")[0]) : ""; },
+
+  // ---------- dados ----------
+  async publicar(silencioso){
+    if(window.MODO_COPIA || State.somenteLeitura || !this.configurado()) return "indisponivel";
+    try{ await this.carregarSdk(); }catch(e){ if(!silencioso) toast("err", this.msgErro(e)); return "erro"; }
+    if(!this.user){ if(!silencioso) toast("err","Entre com seu e-mail e senha em Atualizar Dados → Firebase para publicar."); return "sem-login"; }
+    if(this.rodando) return "rodando";
+    this.rodando = true;
+    try{
+      if(!silencioso) toast("info","Publicando os dados no Firebase…");
+      const obj = await montarDadosCopia();
+      const gz = await LinkCripto.gzip(JSON.stringify(obj)), b64 = GitHubPub.b64(gz);
+      const TAM = 900000, n = Math.ceil(b64.length/TAM), versao = Date.now().toString(36);
+      const partes = this.db.collection("painel_partes");
+      for(let i=0;i<n;i++) await partes.doc(versao+"_"+i).set({d:b64.slice(i*TAM, (i+1)*TAM), v:versao, i});
+      const metaRef = this.db.collection("painel").doc("meta");
+      let ant = null; try{ const a=await metaRef.get(); if(a.exists) ant=a.data(); }catch(e){}
+      await metaRef.set({versao, partes:n, tamanho:gz.length, geradoEm:obj.meta.geradoEm, por:obj.meta.por||"", ultimaAtualizacao:obj.meta.ultimaAtualizacao||null, publicadoPor:this.user.email||""});
+      if(ant && ant.versao && ant.versao!==versao) for(let i=0;i<(ant.partes||0);i++){ try{ await partes.doc(ant.versao+"_"+i).delete(); }catch(e){} }
+      await IDB.put("config", {key:"fireUltimo", value:{em:new Date().toISOString(), tamanho:gz.length, partes:n}});
+      if(!silencioso) toast("ok", `Dados publicados no Firebase (${(gz.length/1048576).toFixed(1)} MB em ${n} parte(s)). Quem abrir o link já vê esta versão.`);
+      if(document.getElementById("pastaPanel")) renderPastaPanel();
+      return "ok";
+    }catch(e){ toast("err","Falha ao publicar no Firebase: "+this.msgErro(e)); return "erro"; }
+    finally{ this.rodando = false; }
+  },
+  async baixarDados(tentativa){
+    await this.carregarSdk();
+    const m = await this.db.collection("painel").doc("meta").get();
+    if(!m.exists) return null;
+    const meta = m.data();
+    try{
+      const docs = await Promise.all(Array.from({length:meta.partes}, (_,i)=>this.db.collection("painel_partes").doc(meta.versao+"_"+i).get()));
+      if(docs.some(d=>!d.exists)) throw new Error("publicação em andamento");
+      const b64 = docs.map(d=>d.data().d).join("");
+      const bin = atob(b64), bytes = new Uint8Array(bin.length);
+      for(let i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+      const d = JSON.parse(await LinkCripto.gunzip(bytes));
+      d.meta = Object.assign({}, d.meta||{}, {geradoEm: meta.geradoEm || (d.meta||{}).geradoEm});
+      return d;
+    }catch(e){
+      if(!tentativa){ await new Promise(ok=>setTimeout(ok, 3000)); return this.baixarDados(1); }   // uma publicação trocou as partes no meio da leitura
+      throw e;
+    }
+  },
+
+  // ---------- validações ----------
+  docId(id){ return encodeURIComponent(String(id)).slice(0, 1400); },
+  async gravarValidacoes(tituloKey, campos, marcar, por){
+    if(!this.ativo()) return false;
+    const em = new Date().toISOString(), lote = this.db.batch();
+    for(const campo of campos){
+      const id = Sanadas.id(tituloKey, campo);
+      lote.set(this.db.collection("validacoes").doc(this.docId(id)), {id, tituloKey, campo, acao: marcar ? "sanar" : "reabrir", por: por || this.nome(), email: this.user.email || "", em});
+    }
+    await lote.commit();
+    return true;
+  },
+  // recebe as validações gravadas a partir de "desde" (ISO) e as aplica à base aberta
+  ouvir(desde, aoAplicar){
+    if(!this.ativo() || this._unsub) return;
+    let q = this.db.collection("validacoes");
+    if(desde) q = q.where("em", ">", desde);
+    this._unsub = q.onSnapshot(async snap=>{
+      const marcas = snap.docChanges().filter(c=>c.type!=="removed").map(c=>c.doc.data()).filter(x=>x && x.id && x.em);
+      if(!marcas.length) return;
+      const r = await Sanadas.mesclarRetorno({marcas});
+      if(aoAplicar) aoAplicar(marcas, r);
+      if(r.aplicadas) render();
+    }, e=>{ console.warn("Firebase: validações", e); });
+  },
+  // painel principal: entra (se já houver login salvo) e passa a receber as validações da equipe
+  async iniciarPrincipal(){
+    if(!this.configurado() || window.MODO_COPIA || State.somenteLeitura) return;
+    try{ await this.carregarSdk(); }catch(e){ return; }
+    if(!this.user) return;
+    let desde = ""; try{ const r=await IDB.get("config","fireValidacoesDesde"); desde=(r && r.value) || ""; }catch(e){}
+    const margem = desde ? new Date(new Date(desde).getTime()-10*60000).toISOString() : "";
+    this.ouvir(margem, async (marcas, r)=>{
+      const max = marcas.map(x=>x.em).sort().pop();
+      if(max && max > desde){ desde = max; try{ await IDB.put("config", {key:"fireValidacoesDesde", value:max}); }catch(e){} }
+      if(r.aplicadas){ toast("info", `${r.aplicadas} validação(ões) da equipe recebida(s) pelo Firebase.`); agendarSalvarSharePoint(); }
+    });
+  },
+};
+async function fireEntrarPainel(){
+  const em=(document.getElementById("fbEmail")||{}).value||"", sn=(document.getElementById("fbSenha")||{}).value||"";
+  if(!em || !sn){ toast("err","Informe e-mail e senha."); return; }
+  try{ await Fire.entrar(em, sn); toast("ok","Conectado ao Firebase como "+Fire.user.email+"."); Fire.iniciarPrincipal(); }
+  catch(e){ toast("err", Fire.msgErro(e)); }
+  renderPastaPanel();
+}
+async function fireSairPainel(){ await Fire.sair(); toast("info","Desconectado do Firebase."); renderPastaPanel(); }
+async function blocoFirebase(){
+  const E = U.escapeHtml;
+  if(!Fire.configurado()) return `<div class="pasta-panel" style="margin-top:8px"><div><strong>🔥 Link para a equipe (Firebase)</strong>
+    <div class="helptext">A configuração do projeto Firebase ainda não foi incluída neste painel.</div></div></div>`;
+  try{ await Fire.carregarSdk(); }catch(e){}
+  const ult = ((await IDB.get("config","fireUltimo"))||{}).value;
+  const quando = ult ? new Date(ult.em).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
+  const url = "https://"+LINK_REPO.split("/")[0].toLowerCase()+".github.io/"+LINK_REPO.split("/")[1]+"/";
+  const campo = "font-size:12px;padding:5px 7px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text)";
+  return `<div class="pasta-panel" style="margin-top:8px;flex-wrap:wrap">
+    <div style="flex:1 1 320px"><strong>🔥 Link para a equipe (Firebase)</strong>
+      <div class="helptext">Publica os dados deste painel no Firebase. A equipe abre <a href="${E(url)}" target="_blank">${E(url)}</a> com e-mail e senha, consulta e marca validações, que chegam aqui na hora.
+        <br>${Fire.user ? `Conectado como <b>${E(Fire.user.email||"")}</b> · <b>publicação automática ativa</b> (junto com a cópia do SharePoint)${quando?` · última: ${quando}`:" · ainda não publicado"}.`
+          : `<div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap"><input id="fbEmail" type="email" placeholder="seu e-mail @qpc.com.br" style="${campo};flex:1 1 180px"><input id="fbSenha" type="password" placeholder="senha" style="${campo};flex:1 1 120px" onkeydown="if(event.key==='Enter')fireEntrarPainel()"></div>`}
+      </div></div>
+    ${Fire.user ? `<button class="btn btn-sm btn-primary" onclick="Fire.publicar(false)">Publicar agora</button><button class="btn btn-sm btn-ghost" onclick="fireSairPainel()">Sair</button>`
+      : `<button class="btn btn-sm btn-primary" onclick="fireEntrarPainel()">Entrar</button>`}
+  </div>`;
+}
+
 async function salvarConfigLink(){
   const c = await GitHubPub.cfg();
   const tk = (document.getElementById("ghToken")||{}).value||"", sn = (document.getElementById("ghSenha")||{}).value||"";
@@ -7644,6 +7809,7 @@ function agendarSalvarSharePoint(){
     if(Conformidade.ocupado && Conformidade.ocupado()) return agendarSalvarSharePoint();   // leitura em andamento: espera terminar
     if(typeof sincronizandoPasta!=="undefined" && sincronizandoPasta) return agendarSalvarSharePoint();
     await salvarNoSharePoint(false, true);
+    try{ if(Fire.configurado()) await Fire.publicar(true); }catch(e){}
     try{ const c=await GitHubPub.cfg(); if(c.token && c.senha) await GitHubPub.publicar(true); }catch(e){}
   }, window.__spDelay || 15000);
 }
@@ -7871,6 +8037,10 @@ async function init(){
   if(!window.MODO_COPIA) Conformidade.reclassificarOrcamentos().then(n=>{ if(n){ Match.reindexar(); render(); toast("info", `${n} anexo(s) reconhecido(s) como orçamento/cotação (não fiscal) e retirado(s) da conferência.`); } }).catch(()=>{});
   await Sanadas.carregar();      // divergências marcadas como sanadas (check manual)
   await Retorno.aplicarLocais(); // cópia/link: validações deste conferente ainda não incorporadas
+  if(window.MODO_LINK && Fire.ativo()){
+    const g = (window.MODO_COPIA && window.MODO_COPIA.meta && window.MODO_COPIA.meta.geradoEm) || "";
+    Fire.ouvir(g ? new Date(new Date(g).getTime()-10*60000).toISOString() : "");   // validações feitas depois desta publicação
+  } else if(!window.MODO_COPIA){ Fire.iniciarPrincipal(); }
   await Autorizacoes.carregar(); // status de aprovação das parcelas (Autorização de Parcela)
   await ValRet.carregar();       // validações do Painel de Validação de Retenções
   await Base3.carregar();        // Extrato de Pagamento e Apropriação por Obra (base de títulos)
@@ -7932,7 +8102,8 @@ async function init(){
     document.getElementById("btnBackup").hidden = true;
     const m=window.MODO_COPIA.meta||{}, b=document.getElementById("somenteLeituraBadge");
     const quando = m.geradoEm ? new Date(m.geradoEm).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}) : "";
-    b.textContent = (window.MODO_LINK ? "👁 Consulta pelo link" : "👁 Cópia somente leitura") + (quando ? " · dados de "+quando : "");
+    b.textContent = (window.MODO_LINK ? "👁 Consulta pelo link" : "👁 Cópia somente leitura") + (quando ? " · dados de "+quando : "") + (window.MODO_LINK && Fire.user ? " · "+(Fire.user.email||"") : "");
+    if(window.MODO_LINK && Fire.user){ b.style.cursor="pointer"; b.title="Clique para sair (trocar de usuário)"; b.onclick=async()=>{ if(confirmarSair()){ await Fire.sair(); location.reload(); } }; }
     b.title = "Cópia gerada a partir do painel de auditoria"+(m.por?" de "+m.por:"")+". Para ver dados mais recentes, abra a cópia mais nova publicada.";
   }
 
@@ -7999,6 +8170,45 @@ setInterval(()=>{
   if(State.somenteLeitura) return;
   tentarSincronizacaoSilenciosaDaPasta().finally(()=>Conformidade.processarPendentes({silencioso:true}));
 }, CICLO_ATUALIZACAO_MS);
+
+function confirmarSair(){ return window.confirm("Sair do painel e entrar com outro usuário?"); }
+// Link com Firebase: login por e-mail e senha (fica salvo no navegador) e download dos dados publicados
+async function abrirDadosFirebase(){
+  const tela = document.createElement("div");
+  tela.style.cssText = "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:rgba(10,14,20,.72);font-family:inherit";
+  const inp = "width:100%;padding:9px;font-size:14px;border:1px solid #b9c2cf;border-radius:8px;box-sizing:border-box;margin-bottom:8px";
+  tela.innerHTML = `<div style="background:var(--surface,#fff);color:var(--text,#1a2333);border-radius:12px;padding:22px 24px;width:min(420px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.35)">
+    <h3 style="margin:0 0 6px;font-size:17px">Painel Contas a Pagar — Auditoria</h3>
+    <p id="fbMsg" style="margin:0 0 12px;font-size:13px;opacity:.8">Conectando…</p>
+    <div id="fbForm" hidden><input id="fbLEmail" type="email" placeholder="seu e-mail @qpc.com.br" style="${inp}" autocomplete="username">
+      <input id="fbLSenha" type="password" placeholder="senha" style="${inp}" autocomplete="current-password">
+      <button id="fbLOk" style="width:100%;padding:9px;border:0;border-radius:8px;background:#1f6feb;color:#fff;font-size:14px;cursor:pointer">Entrar</button>
+      <a href="#" id="fbLReset" style="display:block;margin-top:10px;font-size:12.5px;text-align:center">Esqueci minha senha</a></div></div>`;
+  document.body.appendChild(tela);
+  const msg = t => { const m=document.getElementById("fbMsg"); if(m) m.textContent=t; };
+  try{ await Fire.carregarSdk(); }catch(e){ msg(Fire.msgErro(e)); return null; }
+  if(!Fire.user){
+    msg("Entre com o e-mail e a senha cadastrados para você.");
+    document.getElementById("fbForm").hidden = false;
+    const em = document.getElementById("fbLEmail"), sn = document.getElementById("fbLSenha"); em.focus();
+    await new Promise(ok=>{
+      const tentar = async ()=>{ if(!em.value || !sn.value) return; msg("Entrando…");
+        try{ await Fire.entrar(em.value, sn.value); ok(); }catch(e){ msg(Fire.msgErro(e)); } };
+      document.getElementById("fbLOk").onclick = tentar;
+      sn.addEventListener("keydown", e=>{ if(e.key==="Enter") tentar(); });
+      document.getElementById("fbLReset").onclick = async ev=>{ ev.preventDefault(); if(!em.value){ msg("Digite seu e-mail acima e clique de novo em \"Esqueci minha senha\"."); return; }
+        try{ await Fire.redefinir(em.value); msg("Enviamos um e-mail para redefinir a senha."); }catch(e){ msg(Fire.msgErro(e)); } };
+    });
+    document.getElementById("fbForm").hidden = true;
+  }
+  msg("Baixando os dados…");
+  try{
+    const d = await Fire.baixarDados();
+    if(!d){ msg("Os dados ainda não foram publicados pelo painel principal."); await new Promise(ok=>setTimeout(ok,2500)); }
+    tela.remove();
+    return d;
+  }catch(e){ msg("Não foi possível abrir os dados: "+Fire.msgErro(e)); return null; }
+}
 
 // Link (GitHub Pages): baixa o arquivo de dados e pede a senha da equipe (lembrada neste computador, se marcado)
 async function abrirDadosDoLink(){
@@ -8083,7 +8293,7 @@ async function abrirDadosDoLink(){
   }
   if(elCopia && !editorLocal){ try{ window.MODO_COPIA=JSON.parse(elCopia.textContent); DB_NAME="qpc_painel_fiscal_copia_visualizacao"; }catch(e){ window.MODO_COPIA=null; } }
   if(ehLink && !editorLocal){
-    const d = await abrirDadosDoLink();
+    const d = Fire.configurado() ? await abrirDadosFirebase() : await abrirDadosDoLink();
     window.MODO_COPIA = d || {meta:{}, dados:{}}; window.MODO_LINK = true; DB_NAME = "qpc_painel_fiscal_copia_visualizacao";
   }
   if(elCopia && editorLocal){ try{ elCopia.remove(); }catch(e){} setTimeout(()=>{ try{ toast("info","Arquivo da cópia do SharePoint aberto no computador de quem edita: o painel abriu como PRINCIPAL (base deste navegador + pastas conectadas), não com os dados congelados da cópia."); }catch(e){} }, 1200); }
